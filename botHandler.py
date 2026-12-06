@@ -39,11 +39,26 @@ run8_event_cursor = EventCursor(RUN8_EVENT_LOG, RUN8_EVENT_STATE_FILE) if RUN8_E
 tmp_filename = 'user_list.txt'  # File to hold long user list for sending to Discord (avoiding character limit)
 
 
+USER_OPTION_TYPES = (discord.AppCommandOptionType.user.value, discord.AppCommandOptionType.mentionable.value)
+
+
+def option_display_value(interaction, option) -> str:
+    """Show a user option by name instead of its raw Discord ID (#146)."""
+    value = option.get('value')
+    if option.get('type') not in USER_OPTION_TYPES:
+        return str(value)
+    resolved = interaction.data.get('resolved', {})
+    member = resolved.get('members', {}).get(str(value), {})
+    user = resolved.get('users', {}).get(str(value), {})
+    name = member.get('nick') or user.get('global_name') or user.get('username')
+    return f'@{name}' if name else str(value)
+
+
 def log_message(interaction) -> str:
     log_msg = f'**{interaction.user.name} ({interaction.user.display_name})** executed: `{interaction.command.name} '
     if 'options' in interaction.data:
         for parm in interaction.data['options']:
-            log_msg += f'{parm["value"]} '
+            log_msg += f'{option_display_value(interaction, parm)} '
         log_msg = log_msg[:-1]
     log_msg += f'` in channel: *{interaction.channel}*'
     msgHandler.write_log_file(log_msg)  # Write the same message to our local log file
@@ -100,17 +115,19 @@ def run_discord_bot(ldb):
 
     @client.event
     async def on_member_remove(member):
-        if msgHandler.suspend_user(str(member.id), datetime.date.today(), 'Left discord server', ldb) > 0:
+        try:
+            if msgHandler.suspend_user(str(member.id), datetime.date.today(), 'Left discord server', ldb) < 0:
+                return  # Not an R8DIUM user, nothing to do
             discord_name = dbAccess.get_element(str(member.id), dbAccess.discord_id, dbAccess.discord_name, ldb)
             msg = f' R8DIUM BOT has set {discord_name} to INACTIVE due to leaving server'
-            channel_id = discord.utils.get(client.get_all_channels(), name=CH_ADMIN).id
-            admin_channel = client.get_channel(channel_id)
             msgHandler.write_log_file(msg)
-            await admin_channel.send(msg)
-            if CH_LOG != 'none':
-                channel_id = discord.utils.get(client.get_all_channels(), name=CH_LOG).id
-                log_channel = client.get_channel(channel_id)
-                await log_channel.send(msg)
+            channel_names = [CH_ADMIN] + ([CH_LOG] if CH_LOG != 'none' else [])
+            for channel_name in channel_names:
+                channel = discord.utils.get(client.get_all_channels(), name=channel_name)
+                if channel is not None:
+                    await channel.send(msg)
+        except Exception as error:  # Never let a departing member crash the event handler (#144)
+            msgHandler.write_log_file(f'Error handling departure of member {member.id}: {error}')
 
     @tasks.loop(seconds=int(LOG_SCAN_TIME))
     async def scan_logins(ldb):
