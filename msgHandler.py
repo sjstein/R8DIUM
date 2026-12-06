@@ -171,7 +171,11 @@ def add_role(discord_id, role, ldb):
 
 
 def suspend_user(discord_id, date, reason, ldb):
-    sid = int(dbAccess.get_element(discord_id, dbAccess.discord_id, dbAccess.sid, ldb))
+    """Suspend a user. Returns their sid, or -1 if they are not a known user (#144)."""
+    try:
+        sid = int(dbAccess.get_element(discord_id, dbAccess.discord_id, dbAccess.sid, ldb))
+    except (TypeError, ValueError):
+        return -1
     if sid < 0:
         return -1
     dbAccess.set_element(discord_id, dbAccess.discord_id, dbAccess.active, False, ldb)
