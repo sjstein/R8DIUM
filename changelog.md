@@ -1,11 +1,17 @@
 # R8DIUM Changelog
 
-### Unreleased
+### 6-Dec-2026 [Joules]
+
+**Version Update** : "Joules"
+
 * Fixed intermittent "The application did not respond" errors: every command now acknowledges Discord immediately, posts to the log channel in the background, and tells the user if it fails or takes too long (#156).
 * Added cause-specific administrator notifications for manual and crash-driven restarts, followed by Otto readiness or failure notifications.
 * Fixed an error when a member leaves the Discord server; departures of non-R8DIUM users are now ignored quietly (#144).
 * Command log entries now show users by name instead of their Discord ID (#146).
 * Added optional administrator notifications when the Linux Run8 supervisor automatically restarts Run8 after an unexpected exit.
+* Hardened Windows Run8 restarts and kept long-running start/restart responses from timing out in Discord.
+
+### 7-Oct-2026 [Iconic]
 * Added configurable cross-platform start, stop, and restart commands for Linux and container deployments (#148).
 * Preserved the existing Windows `startServer.bat` and process control behavior when commands are left blank.
 * Updated world-save downloads to use platform-independent temporary paths.
