@@ -50,11 +50,103 @@ def log_message(interaction) -> str:
     return log_msg
 
 
+# Discord requires a first response to a slash command within 3 seconds, or the user sees
+# "The application did not respond". Every command is therefore deferred ("R8DIUM is thinking...") before it
+# runs, and its answer is sent as a followup, which Discord accepts for up to 15 minutes (issue #156).
+COMMAND_TIMEOUT_SECONDS = 30
+# Server lifecycle commands wait on serverControl, which allows up to 60 s for the command plus stop timeouts.
+LONG_COMMAND_TIMEOUT_SECONDS = 180
+LONG_RUNNING_COMMANDS = {'restart_server', 'kill_server'}
+COMMAND_TIMEOUT_MESSAGE = ('**R8DIUM did not finish this command in time.** It may still complete in the background; '
+                           'check the admin channel before trying again.')
+COMMAND_ERROR_MESSAGE = '**R8DIUM hit an error running this command.** Details were written to the R8DIUM log.'
+_answered_interactions = set()
+_background_tasks = set()
+
+
+def _run_in_background(coro):
+    """Schedule a coroutine without waiting for it, keeping a reference so it is not garbage collected."""
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return task
+
+
+async def reply(interaction: discord.Interaction, content=None, *, file=None):
+    """Send a command's ephemeral answer, as a followup if the interaction was already deferred."""
+    _answered_interactions.add(interaction.id)
+    kwargs = {'ephemeral': True}
+    if content is not None:
+        kwargs['content'] = content
+    if file is not None:
+        kwargs['file'] = file
+    if interaction.response.is_done():
+        await interaction.followup.send(**kwargs)
+    else:
+        await interaction.response.send_message(**kwargs)  # noqa
+
+
+async def _send_command_log(interaction: discord.Interaction, message: str):
+    try:
+        log_channel = discord.utils.get(interaction.guild.channels, name=CH_LOG)  # return channel id from name
+        if log_channel is None:
+            msgHandler.write_log_file(f'Unable to post command log: log channel [{CH_LOG}] was not found')
+            return
+        await log_channel.send(message)
+    except discord.DiscordException as error:
+        msgHandler.write_log_file(f'Unable to post command log: {error}')
+
+
+def post_command_log(interaction: discord.Interaction):
+    """Record the command locally now and post it to the log channel without delaying the reply."""
+    message = log_message(interaction)  # Also writes the local log file
+    if CH_LOG != 'none':
+        _run_in_background(_send_command_log(interaction, message))
+
+
+async def _command_watchdog(interaction: discord.Interaction, timeout: float):
+    """Tell the user if a command has not answered in time, instead of leaving "thinking..." up forever."""
+    try:
+        await asyncio.sleep(timeout)
+        if interaction.id in _answered_interactions:
+            return
+        name = interaction.command.name if interaction.command else 'unknown'
+        msgHandler.write_log_file(f'Command [{name}] did not respond within {timeout} seconds')
+        await interaction.followup.send(COMMAND_TIMEOUT_MESSAGE, ephemeral=True)
+    except discord.DiscordException as error:
+        msgHandler.write_log_file(f'Unable to send command timeout notice: {error}')
+    finally:
+        _answered_interactions.discard(interaction.id)
+
+
+class DeferringCommandTree(discord.app_commands.CommandTree):
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.type is discord.InteractionType.application_command and not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            name = interaction.command.name if interaction.command else ''
+            timeout = LONG_COMMAND_TIMEOUT_SECONDS if name in LONG_RUNNING_COMMANDS else COMMAND_TIMEOUT_SECONDS
+            _run_in_background(_command_watchdog(interaction, timeout))
+        return True
+
+    async def on_error(self, interaction: discord.Interaction, error: discord.app_commands.AppCommandError):
+        name = interaction.command.name if interaction.command else 'unknown'
+        msgHandler.write_log_file(f'Command [{name}] failed: {error!r}')
+        await super().on_error(interaction, error)  # Keep the traceback on the console
+        if interaction.id in _answered_interactions:
+            return
+        _answered_interactions.add(interaction.id)
+        try:
+            await reply(interaction, COMMAND_ERROR_MESSAGE)
+        except discord.DiscordException as send_error:
+            msgHandler.write_log_file(f'Unable to send command error notice: {send_error}')
+
+
 def run_discord_bot(ldb):
     from discord import app_commands
     from discord.ext import commands
 
-    client = commands.Bot(command_prefix="!", intents=discord.Intents.all())
+    client = commands.Bot(command_prefix="!", intents=discord.Intents.all(),
+                          tree_cls=DeferringCommandTree)
 
     @client.event
     async def on_ready():
@@ -229,100 +321,82 @@ def run_discord_bot(ldb):
 
     @client.tree.command(name='bot_commands', description=f'Show all commands available')
     async def bot_commands(interaction: discord.Interaction):
-        if CH_LOG != 'none':
-            log_channel = discord.utils.get(interaction.guild.channels, name=CH_LOG)  # return channel id from name
-            await log_channel.send(log_message(interaction))
+        post_command_log(interaction)
         response = ''
         command_list = await client.tree.fetch_commands()
         for command in command_list:
             response += f'**{command.name}** : *{command.description}*\n'
-        await interaction.response.send_message(response, ephemeral=True)  # noqa
+        await reply(interaction, response)
 
     @client.tree.command(name='list_users', description=f'List all users in database')
     async def list_users(interaction: discord.Interaction):
-        if CH_LOG != 'none':
-            log_channel = discord.utils.get(interaction.guild.channels, name=CH_LOG)  # return channel id from name
-            await log_channel.send(log_message(interaction))
+        post_command_log(interaction)
         response = msgHandler.list_users(ldb)
         if len(response) > discord_char_limit:
             tf = open(tmp_filename, 'w')
             tf.write(response)
             tf.close()
-            await interaction.response.send_message(file=discord.File(tmp_filename), ephemeral=True)  # noqa
+            await reply(interaction, file=discord.File(tmp_filename))
         else:
-            await interaction.response.send_message(response, ephemeral=True)  # noqa
+            await reply(interaction, response)
 
     @client.tree.command(name='read_notes',
                          description=f'Display all notes for user @id')
     @app_commands.describe(member='@id')
     async def read_notes(interaction: discord.Interaction, member: discord.Member):
-        if CH_LOG != 'none':
-            log_channel = discord.utils.get(interaction.guild.channels, name=CH_LOG)  # return channel id from name
-            await log_channel.send(log_message(interaction))
+        post_command_log(interaction)
         response = '* ' + msgHandler.show_notes(str(member.id), ldb).replace('|', '\n* ')
-        await interaction.response.send_message(response, ephemeral=True)  # noqa
+        await reply(interaction, response)
 
     @client.tree.command(name='write_note',
                          description=f'write note about @id')
     @app_commands.describe(member='@id',
                            note='Note to add to user data')
     async def write_note(interaction: discord.Interaction, member: discord.Member, note: str):
-        if CH_LOG != 'none':
-            log_channel = discord.utils.get(interaction.guild.channels, name=CH_LOG)  # return channel id from name
-            await log_channel.send(log_message(interaction))
+        post_command_log(interaction)
         response = msgHandler.add_note(str(member.id), note, ldb)
-        await interaction.response.send_message(response, ephemeral=True)  # noqa
+        await reply(interaction, response)
 
     @client.tree.command(name='show_user',
                          description=f'Display all fields for user @id')
     @app_commands.describe(member='@id')
     async def show_user(interaction: discord.Interaction, member: discord.Member):
-        if CH_LOG != 'none':
-            log_channel = discord.utils.get(interaction.guild.channels, name=CH_LOG)  # return channel id from name
-            await log_channel.send(log_message(interaction))
+        post_command_log(interaction)
         response = msgHandler.show_user(str(member.id), ldb)
-        await interaction.response.send_message(response, ephemeral=True)  # noqa
+        await reply(interaction, response)
 
     @client.tree.command(name='show_user_by_sid',
                          description=f'Display all fields for user server id <sid>')
     @app_commands.describe(sid='server id number')
     async def show_user_by_sid(interaction: discord.Interaction, sid: int):
-        if CH_LOG != 'none':
-            log_channel = discord.utils.get(interaction.guild.channels, name=CH_LOG)  # return channel id from name
-            await log_channel.send(log_message(interaction))
+        post_command_log(interaction)
         response = msgHandler.show_user_by_id(sid, ldb)
-        await interaction.response.send_message(response, ephemeral=True)  # noqa
+        await reply(interaction, response)
 
     @client.tree.command(name='add_user',
                          description=f'Add a new user <discord_id>')
     @app_commands.describe(member='@id')
     async def add_user(interaction: discord.Interaction, member: discord.Member):
-        if CH_LOG != 'none':
-            log_channel = discord.utils.get(interaction.guild.channels, name=CH_LOG)  # return channel id from name
-            await log_channel.send(log_message(interaction))
+        post_command_log(interaction)
         discord_name = await client.fetch_user(member.id)
         response = msgHandler.add_user(str(member.id), discord_name, ldb)
-        await interaction.response.send_message(response, ephemeral=True)  # noqa
+        await reply(interaction, response)
 
     @client.tree.command(name='change_role',
                          description=f'Set role <role_str> to user @id')
     @app_commands.describe(member='@id', role='role name')
     async def change_role(interaction: discord.Interaction, member: discord.Member, role: str):
-        if CH_LOG != 'none':
-            log_channel = discord.utils.get(interaction.guild.channels, name=CH_LOG)  # return channel id from name
-            await log_channel.send(log_message(interaction))
+        post_command_log(interaction)
         response = msgHandler.add_role(str(member.id), role, ldb)
-        await interaction.response.send_message(response, ephemeral=True)  # noqa
+        await reply(interaction, response)
 
     @client.tree.command(name='del_user',
                          description=f'Delete user @id')
     @app_commands.describe(member='@id')
     async def del_user(interaction: discord.Interaction, member: discord.Member):
-        if CH_LOG != 'none':
-            log_channel = discord.utils.get(interaction.guild.channels, name=CH_LOG)  # return channel id from name
-            await log_channel.send(log_message(interaction))
+        post_command_log(interaction)
         response = msgHandler.delete_user(str(member.id), ldb)
-        await interaction.response.send_message(response, ephemeral=True)  # noqa
+        await reply(interaction, response)
 
     @client.tree.command(name='ban_user',
                          description=f'ban user @id <duration(days)> <reason(string)>')
@@ -330,9 +404,7 @@ def run_discord_bot(ldb):
                            duration='Length of ban in days',
                            reason='Reason for ban (short description)')
     async def ban_user(interaction: discord.Interaction, member: discord.Member, duration: int, reason: str):
-        if CH_LOG != 'none':
-            log_channel = discord.utils.get(interaction.guild.channels, name=CH_LOG)  # return channel id from name
-            await log_channel.send(log_message(interaction))
+        post_command_log(interaction)
         if dbAccess.get_element(str(member.id), dbAccess.discord_id, dbAccess.banned, ldb) != 'True':
             response = msgHandler.ban_user(str(member.id), interaction.user.name, duration, reason, ldb)
             # Write a message on the admin channel letting other admins know a user has been banned
@@ -340,15 +412,13 @@ def run_discord_bot(ldb):
             await admin_channel.send(response)
         else:
             response = f'*{member.name}* **is already banned** - ignoring request'
-        await interaction.response.send_message(response, ephemeral=True)  # noqa
+        await reply(interaction, response)
 
     @client.tree.command(name='unban_user',
                          description=f'unban user @id')
     @app_commands.describe(member='@id')
     async def unban_user(interaction: discord.Interaction, member: discord.Member):
-        if CH_LOG != 'none':
-            log_channel = discord.utils.get(interaction.guild.channels, name=CH_LOG)  # return channel id from name
-            await log_channel.send(log_message(interaction))
+        post_command_log(interaction)
         if dbAccess.get_element(str(member.id), dbAccess.discord_id, dbAccess.banned, ldb) != 'False':
             response = msgHandler.unban_user(str(member.id), interaction.user.name, ldb)
             # Write a message to the admin channel letting other admins know a user has been un-banned
@@ -356,15 +426,13 @@ def run_discord_bot(ldb):
             await admin_channel.send(response)
         else:
             response = f'*{member.name}* is **not currently banned** - ignoring request'
-        await interaction.response.send_message(response, ephemeral=True)  # noqa
+        await reply(interaction, response)
 
     @client.tree.command(name='reactivate_user',
                          description=f'reactivate user @id')
     @app_commands.describe(member='@id')
     async def reactivate_user(interaction: discord.Interaction, member: discord.Member):
-        if CH_LOG != 'none':
-            log_channel = discord.utils.get(interaction.guild.channels, name=CH_LOG)  # return channel id from name
-            await log_channel.send(log_message(interaction))
+        post_command_log(interaction)
         if dbAccess.get_element(str(member.id), dbAccess.discord_id, dbAccess.active, ldb) != 'True':
             response = msgHandler.activate_user(str(member.id), interaction.user.name, ldb)
             # Write a message to the admin channel letting other admins know a user has been un-banned
@@ -372,28 +440,24 @@ def run_discord_bot(ldb):
             await admin_channel.send(response)
         else:
             response = f'*{member.name}* is **already active** - ignoring request'
-        await interaction.response.send_message(response, ephemeral=True)  # noqa
+        await reply(interaction, response)
 
     @client.tree.command(name='generate_pass',
                          description=f'Generate a new password for user @id')
     @app_commands.describe(member='@id')
     async def generate_pass(interaction: discord.Interaction, member: discord.Member):
-        if CH_LOG != 'none':
-            log_channel = discord.utils.get(interaction.guild.channels, name=CH_LOG)  # return channel id from name
-            await log_channel.send(log_message(interaction))
+        post_command_log(interaction)
         response = msgHandler.new_pass(str(member.id), ldb)
-        await interaction.response.send_message(response, ephemeral=True)  # noqa
+        await reply(interaction, response)
 
     @client.tree.command(name='arb_read',
                          description=f'read value of field <field> of user @id')
     @app_commands.describe(member='@id',
                            field='Field name to show')
     async def arb_read(interaction: discord.Interaction, member: discord.Member, field: str):
-        if CH_LOG != 'none':
-            log_channel = discord.utils.get(interaction.guild.channels, name=CH_LOG)  # return channel id from name
-            await log_channel.send(log_message(interaction))
+        post_command_log(interaction)
         response = f'{field} : {msgHandler.read_field(str(member.id), field, ldb)}'
-        await interaction.response.send_message(response, ephemeral=True)  # noqa
+        await reply(interaction, response)
 
     @client.tree.command(name='arb_write',
                          description=f'write value <val> to field <field> of user @id')
@@ -401,11 +465,9 @@ def run_discord_bot(ldb):
                            field='Field name to write to',
                            val='Value to write')
     async def arb_write(interaction: discord.Interaction, member: discord.Member, field: str, val: str = ''):
-        if CH_LOG != 'none':
-            log_channel = discord.utils.get(interaction.guild.channels, name=CH_LOG)  # return channel id from name
-            await log_channel.send(log_message(interaction))
+        post_command_log(interaction)
         response = msgHandler.write_field(str(member.id), field, val, ldb)
-        await interaction.response.send_message(response, ephemeral=True)  # noqa
+        await reply(interaction, response)
 
     @client.tree.command(name='arb_write_by_sid',
                          description=f'write value <val> to field <field> of user with server id <sid>')
@@ -413,11 +475,9 @@ def run_discord_bot(ldb):
                            field='Field name to write to',
                            val='Value to write')
     async def arb_write_by_sid(interaction: discord.Interaction, sid: int, field: str, val: str = ''):
-        if CH_LOG != 'none':
-            log_channel = discord.utils.get(interaction.guild.channels, name=CH_LOG)  # return channel id from name
-            await log_channel.send(log_message(interaction))
+        post_command_log(interaction)
         response = msgHandler.write_field_by_sid(sid, field, val, ldb)
-        await interaction.response.send_message(response, ephemeral=True)  # noqa
+        await reply(interaction, response)
 
     # The following commands are to be opened up to all Discord users who have access to your server
     @client.tree.command(name='show_password',
@@ -425,28 +485,22 @@ def run_discord_bot(ldb):
     async def show_password(interaction: discord.Interaction):
         user_id = str(interaction.user.id)
         discord_name = await client.fetch_user(int(user_id))
-        if CH_LOG != 'none':
-            log_channel = discord.utils.get(interaction.guild.channels, name=CH_LOG)  # return channel id from name
-            await log_channel.send(log_message(interaction))
+        post_command_log(interaction)
         response = msgHandler.show_pass(user_id, discord_name, ldb)
-        await interaction.response.send_message(response, ephemeral=True)  # noqa
+        await reply(interaction, response)
 
     @client.tree.command(name='refresh_pass',
                          description=f'Refresh your Run8 server password and display in a message only you can see')
     async def refresh_pass(interaction: discord.Interaction):
         user_id = str(interaction.user.id)
-        if CH_LOG != 'none':
-            log_channel = discord.utils.get(interaction.guild.channels, name=CH_LOG)  # return channel id from name
-            await log_channel.send(log_message(interaction))
+        post_command_log(interaction)
         response = msgHandler.new_pass(user_id, ldb)
-        await interaction.response.send_message(response, ephemeral=True)  # noqa
+        await reply(interaction, response)
 
     @client.tree.command(name='server_info',
                          description=f'Show the Run 8 server address and port')
     async def server_info(interaction: discord.Interaction):
-        if CH_LOG != 'none':
-            log_channel = discord.utils.get(interaction.guild.channels, name=CH_LOG)  # return channel id from name
-            await log_channel.send(log_message(interaction))
+        post_command_log(interaction)
         i = 0
         response = ''
         for server in R8SERVER_NAME:
@@ -456,22 +510,19 @@ def run_discord_bot(ldb):
                          f'* address: **{R8SERVER_ADDR[i]}**\n'
                          f'* port:    **{R8SERVER_PORT[i]}**\n')
             i += 1
-        await interaction.response.send_message(response, ephemeral=True)  # noqa
+        await reply(interaction, response)
 
     @client.tree.command(name='restart_server', description=f'Kill Run8 server and restart')
     @app_commands.describe(sname='Server name to restart')
     async def restart_server(interaction: discord.Interaction, sname: str = ''):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        if CH_LOG != 'none':
-            log_channel = discord.utils.get(interaction.guild.channels, name=CH_LOG)  # return channel id from name
-            await log_channel.send(log_message(interaction))
+        post_command_log(interaction)
         if sname == '':
             sname = R8SERVER_NAME[0]
         # Find server parameters within server list
         if sname not in R8SERVER_NAME:
             response = f'Server name [{sname}] not known\n'
             response += 'Use "/server_info" for a list of valid server names.'
-            await interaction.edit_original_response(content=response)
+            await reply(interaction, response)
             return
         server_index = R8SERVER_NAME.index(sname)
         result = await asyncio.to_thread(
@@ -495,24 +546,21 @@ def run_discord_bot(ldb):
                 f'Requested by: {actor}',
                 f'Reason: {result.message}',
             ])
-        await interaction.edit_original_response(content=response)
+        await reply(interaction, response)
         admin_channel = discord.utils.get(interaction.guild.channels, name=CH_ADMIN)
         await admin_channel.send(admin_message)
 
     @client.tree.command(name='kill_server', description=f'Kill Run8 server')
     @app_commands.describe(sname='Server name to kill')
     async def kill_server(interaction: discord.Interaction, sname: str = ''):
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        if CH_LOG != 'none':
-            log_channel = discord.utils.get(interaction.guild.channels, name=CH_LOG)  # return channel id from name
-            await log_channel.send(log_message(interaction))
+        post_command_log(interaction)
         if sname == '':
             sname = R8SERVER_NAME[0]
         # Find server parameters within server list
         if sname not in R8SERVER_NAME:
             response = f'Server name [{sname}] not known\n'
             response += 'Use "/server_info" for a list of valid server names.'
-            await interaction.edit_original_response(content=response)
+            await reply(interaction, response)
             return
         server_index = R8SERVER_NAME.index(sname)
         result = await asyncio.to_thread(
@@ -525,7 +573,7 @@ def run_discord_bot(ldb):
             R8SERVER_RESTART_COMMAND[server_index],
         )
         response = result.message
-        await interaction.edit_original_response(content=response)
+        await reply(interaction, response)
         admin_channel = discord.utils.get(interaction.guild.channels, name=CH_ADMIN)
         await admin_channel.send(response)
 
@@ -534,16 +582,14 @@ def run_discord_bot(ldb):
                            sname='Server name')
     async def download_file(interaction: discord.Interaction, fname: str, sname: str = ''):
         print('here in the send file')
-        if CH_LOG != 'none':
-            log_channel = discord.utils.get(interaction.guild.channels, name=CH_LOG)  # return channel id from name
-            await log_channel.send(log_message(interaction))
+        post_command_log(interaction)
         if sname == '':
             sname = R8SERVER_NAME[0]
         # Find server parameters within server list
         if sname not in R8SERVER_NAME:
             response = f'Server name [{sname}] not known\n'
             response += 'Use "/server_info" for a list of valid server names.'
-            await interaction.response.send_message(response, ephemeral=True)  # noqa
+            await reply(interaction, response)
             return
         server_index = R8SERVER_NAME.index(sname)
         eligible_files = {
@@ -555,20 +601,20 @@ def run_discord_bot(ldb):
         requested_file = eligible_files.get(fname.lower())
         if requested_file is None:
             response = f'Filename "{fname}" not found\n'
-            await interaction.response.send_message(response, ephemeral=True)  # noqa
+            await reply(interaction, response)
             return
         if requested_file == '':
             response = f'**Error**: {fname} file not eligible for download.\n'
-            await interaction.response.send_message(response, ephemeral=True)  # noqa
+            await reply(interaction, response)
             return
         requested_file = pathlib.Path(requested_file)
         if not requested_file.is_file():
             response = f'**Error**: the configured {fname} file does not exist.\n'
-            await interaction.response.send_message(response, ephemeral=True)  # noqa
+            await reply(interaction, response)
             return
 
         if fname.lower() != 'world':
-            await interaction.response.send_message(file=discord.File(str(requested_file)), ephemeral=True)  # noqa
+            await reply(interaction, file=discord.File(str(requested_file)))
             return
 
         source = pathlib.Path(requested_file)
@@ -576,22 +622,20 @@ def run_discord_bot(ldb):
             archive = pathlib.Path(temp_dir) / 'Auto Save World.zip'
             with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as zip_file:
                 zip_file.write(source, arcname='Auto Save World.xml')
-            await interaction.response.send_message(file=discord.File(str(archive)), ephemeral=True)  # noqa
+            await reply(interaction, file=discord.File(str(archive)))
 
     @client.tree.command(name='admin_file_download', description=f'Download admin files from server')
     @app_commands.describe(fname='The name of the file to send [database, log, r8dium_log, security]',
                            sname='Server name')
     async def admin_file_download(interaction: discord.Interaction, fname: str, sname: str = ''):
-        if CH_LOG != 'none':
-            log_channel = discord.utils.get(interaction.guild.channels, name=CH_LOG)  # return channel id from name
-            await log_channel.send(log_message(interaction))
+        post_command_log(interaction)
         if sname == '':
             sname = R8SERVER_NAME[0]
         # Find server parameters within server list
         if sname not in R8SERVER_NAME:
             response = f'Server name [{sname}] not known\n'
             response += 'Use "/server_info" for a list of valid server names.'
-            await interaction.response.send_message(response, ephemeral=True)  # noqa
+            await reply(interaction, response)
             return
         else:
             if fname.lower() == 'security':
@@ -604,12 +648,12 @@ def run_discord_bot(ldb):
                 spath = USER_DB + '.csv'
             else:
                 response = f'Filename "{fname}" not found\n'
-                await interaction.response.send_message(response, ephemeral=True)  # noqa
+                await reply(interaction, response)
                 return
             if spath == '':
                 response = f'**Error**: {fname} file not eligible for download.\n'
-                await interaction.response.send_message(response, ephemeral=True)  # noqa
+                await reply(interaction, response)
                 return
-        await interaction.response.send_message(file=discord.File(spath), ephemeral=True)  # noqa
+        await reply(interaction, file=discord.File(spath))
 
     client.run(TOKEN)

@@ -1,6 +1,7 @@
 # R8DIUM Changelog
 
 ### Unreleased
+* Fixed intermittent "The application did not respond" errors: every command now acknowledges Discord immediately, posts to the log channel in the background, and tells the user if it fails or takes too long (#156).
 * Added cause-specific administrator notifications for manual and crash-driven restarts, followed by Otto readiness or failure notifications.
 * Added optional administrator notifications when the Linux Run8 supervisor automatically restarts Run8 after an unexpected exit.
 * Added configurable cross-platform start, stop, and restart commands for Linux and container deployments (#148).
